@@ -1,0 +1,335 @@
+diff --git a/app/src/main/java/com/malayalamlive/tv/Adapters.kt b/app/src/main/java/com/malayalamlive/tv/Adapters.kt
+index b947086..1cd8957 100644
+--- a/app/src/main/java/com/malayalamlive/tv/Adapters.kt
++++ b/app/src/main/java/com/malayalamlive/tv/Adapters.kt
+@@ -47,37 +47,81 @@ class SidebarAdapter(private val onClick: (SidebarItem) -> Unit) : RecyclerView.
+ 
+ class ChannelAdapter(
+     private val onClick: (Int) -> Unit,
+     private val onLongClick: (Int) -> Unit,
+ ) : RecyclerView.Adapter<ChannelAdapter.Holder>() {
+ 
+     var items: List<Channel> = emptyList()
+         set(value) { field = value; notifyDataSetChanged() }
+     var favorites: Set<String> = emptySet()
+ 
+     class Holder(val binding: ItemChannelBinding) : RecyclerView.ViewHolder(binding.root)
+ 
++    private companion object {
++        const val FOCUS_SCALE = 1.08f
++        const val FOCUS_LIFT = 12f
++    }
++
+     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+         val holder = Holder(ItemChannelBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+         holder.binding.root.setOnFocusChangeListener { v, hasFocus ->
+-            val scale = if (hasFocus) 1.08f else 1f
+-            v.animate().scaleX(scale).scaleY(scale).translationZ(if (hasFocus) 12f else 0f).setDuration(150).start()
++            val scale = if (hasFocus) FOCUS_SCALE else 1f
++            v.animate().scaleX(scale).scaleY(scale).translationZ(if (hasFocus) FOCUS_LIFT else 0f).setDuration(150).start()
+         }
+         return holder
+     }
+ 
+     override fun getItemCount() = items.size
+ 
++    /**
++     * The focus animation in onCreateViewHolder drives scaleX, scaleY and translationZ (not
++     * elevation). Put a card back to its resting state so a reused view never shows a stale one.
++     */
++    private fun resetCardState(card: View) {
++        card.animate().cancel()
++        card.scaleX = 1f
++        card.scaleY = 1f
++        card.translationZ = 0f
++    }
++
++    override fun onViewRecycled(holder: Holder) {
++        super.onViewRecycled(holder)
++        resetCardState(holder.binding.root)
++    }
++
++    /** RecyclerView can re-attach a cached view without recycling or rebinding it, so reset here too. */
++    override fun onViewDetachedFromWindow(holder: Holder) {
++        super.onViewDetachedFromWindow(holder)
++        resetCardState(holder.binding.root)
++    }
++
++    /**
++     * The focus listener only fires when focus changes. If a card still has focus when it is
++     * attached again, restore its focused look directly (no new animation is started).
++     */
++    override fun onViewAttachedToWindow(holder: Holder) {
++        super.onViewAttachedToWindow(holder)
++        val card = holder.binding.root
++        if (card.hasFocus() && card.scaleX < FOCUS_SCALE) {
++            card.animate().cancel()
++            card.scaleX = FOCUS_SCALE
++            card.scaleY = FOCUS_SCALE
++            card.translationZ = FOCUS_LIFT
++        }
++    }
++
+     override fun onBindViewHolder(holder: Holder, position: Int) {
+         val channel = items[position]
++        // A card that is not focused starts from its resting state; a focused card keeps its own animation.
++        if (!holder.binding.root.hasFocus()) resetCardState(holder.binding.root)
+         with(holder.binding) {
+             number.text = (position + 1).toString()
+             name.text = channel.name
+             meta.text = channelMeta(root.context, channel)
+             favorite.visibility = if (Categories.isFavorite(channel, favorites)) View.VISIBLE else View.GONE
+             badge.text = when {
+                 channel.isYouTube -> "YouTube"
+                 (channel.bestQuality ?: 0) >= 720 -> "HD"
+                 else -> ""
+             }
+             badge.visibility = if (badge.text.isEmpty()) View.GONE else View.VISIBLE
+             logo.load(channel.logo) {
+diff --git a/app/src/main/java/com/malayalamlive/tv/MainActivity.kt b/app/src/main/java/com/malayalamlive/tv/MainActivity.kt
+index 0571b4d..8bd24ef 100644
+--- a/app/src/main/java/com/malayalamlive/tv/MainActivity.kt
++++ b/app/src/main/java/com/malayalamlive/tv/MainActivity.kt
+@@ -22,34 +22,37 @@ import androidx.lifecycle.lifecycleScope
+ import androidx.recyclerview.widget.RecyclerView
+ import com.malayalamlive.tv.databinding.ActivityMainBinding
+ import kotlinx.coroutines.launch
+ 
+ class MainActivity : AppCompatActivity() {
+ 
+     private companion object {
+         const val ACTION_REFRESH = "action:refresh"
+         const val ACTION_SOURCES = "action:sources"
+         const val ACTION_PLAYLISTS = "action:playlists"
+         const val ACTION_UPDATE = "action:update"
+         const val CATEGORY_DELAY_MS = 180L
++        const val STATE_CATEGORY = "category"
++        const val STATE_POSITION = "position"
+     }
+ 
+     private lateinit var binding: ActivityMainBinding
+     private lateinit var repository: PlaylistRepository
+     private lateinit var updater: Updater
+     private var update: ReleaseInfo? = null
+     private var allChannels: List<Channel> = emptyList()
+     private var currentCategory: String = Categories.MALAYALAM
+     private var pendingCategory: String? = null
+     private var firstLoad = true
++    private var restoredState: Pair<String, Int>? = null
+ 
+     private val handler = Handler(Looper.getMainLooper())
+     private val applyPending = Runnable { pendingCategory?.let { showCategory(it) }; pendingCategory = null }
+ 
+     private val sidebarAdapter = SidebarAdapter { onSidebarClick(it) }
+     private val channelAdapter = ChannelAdapter(
+         onClick = { play(it) },
+         onLongClick = { toggleFavorite(it) },
+     )
+ 
+     /** Focus left the sidebar: commit any half-scrolled category and re-select the active one. */
+     private val focusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
+@@ -60,24 +63,32 @@ class MainActivity : AppCompatActivity() {
+             }
+             selectActiveCategoryRow()
+         }
+     }
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         binding = ActivityMainBinding.inflate(layoutInflater)
+         setContentView(binding.root)
+         repository = PlaylistRepository(this)
+         updater = Updater(this)
+ 
++        // The system rebuilt this screen (for example it freed memory while the player was open).
++        savedInstanceState?.let { state ->
++            state.getString(STATE_CATEGORY)?.let { category ->
++                currentCategory = category
++                restoredState = category to state.getInt(STATE_POSITION, 0)
++            }
++        }
++
+         binding.sidebar.adapter = sidebarAdapter
+         binding.sidebar.setOnChildViewHolderSelectedListener(object : OnChildViewHolderSelectedListener() {
+             override fun onChildViewHolderSelected(
+                 parent: RecyclerView,
+                 child: RecyclerView.ViewHolder?,
+                 position: Int,
+                 subposition: Int,
+             ) {
+                 val item = sidebarAdapter.items.getOrNull(position) ?: return
+                 // Categories switch as you scroll through them; actions wait for OK.
+                 if (item.isAction || !binding.sidebar.hasFocus()) return
+                 pendingCategory = item.key
+@@ -105,58 +116,79 @@ class MainActivity : AppCompatActivity() {
+         })
+ 
+         load(forceRefresh = false)
+         checkForUpdate(userAsked = false)
+     }
+ 
+     override fun onDestroy() {
+         binding.root.viewTreeObserver.removeOnGlobalFocusChangeListener(focusListener)
+         handler.removeCallbacksAndMessages(null)
+         super.onDestroy()
+     }
+ 
++    override fun onSaveInstanceState(outState: Bundle) {
++        super.onSaveInstanceState(outState)
++        outState.putString(STATE_CATEGORY, currentCategory)
++        outState.putInt(STATE_POSITION, binding.channels.selectedPosition.coerceAtLeast(0))
++    }
++
+     override fun onResume() {
+         super.onResume()
+         // Favourites and history change while watching; refresh counts without moving focus.
+         if (allChannels.isNotEmpty()) {
+             refreshSidebar()
+             val updated = filtered(currentCategory)
+-            channelAdapter.favorites = ChannelStore.favorites(this)
++            val favorites = ChannelStore.favorites(this)
+             if (updated != channelAdapter.items) {
+                 val position = binding.channels.selectedPosition
++                channelAdapter.favorites = favorites
+                 channelAdapter.items = updated
+                 binding.channels.selectedPosition = position.coerceIn(0, (updated.size - 1).coerceAtLeast(0))
+-            } else {
+-                channelAdapter.notifyItemRangeChanged(0, updated.size)
++            } else if (favorites != channelAdapter.favorites) {
++                // Same channels in the same order: rebind only the cards whose star changed.
++                val previous = channelAdapter.favorites
++                channelAdapter.favorites = favorites
++                updated.forEachIndexed { index, channel ->
++                    if (Categories.isFavorite(channel, previous) != Categories.isFavorite(channel, favorites)) {
++                        channelAdapter.notifyItemChanged(index)
++                    }
++                }
+             }
+         }
+     }
+ 
+     private fun load(forceRefresh: Boolean) {
+         binding.progress.visibility = View.VISIBLE
+         binding.status.text = getString(R.string.loading)
+         lifecycleScope.launch {
+             val result = repository.load(forceRefresh)
+             allChannels = result.channels
+             binding.progress.visibility = View.GONE
+             binding.status.text = getString(R.string.channel_count, allChannels.size)
+             if (result.failedSources.isNotEmpty()) {
+                 Toast.makeText(
+                     this@MainActivity,
+                     getString(R.string.sources_failed, result.failedSources.joinToString()),
+                     Toast.LENGTH_LONG,
+                 ).show()
+             }
+             refreshSidebar()
+             showCategory(currentCategory, force = true)
++            restoredState?.let { (category, position) ->
++                restoredState = null
++                // Only if that category still exists; otherwise the position would belong to another list.
++                if (category == currentCategory) {
++                    binding.channels.selectedPosition = position.coerceIn(0, (channelAdapter.items.size - 1).coerceAtLeast(0))
++                }
++            }
+             if (firstLoad || !binding.root.hasFocus()) {
+                 firstLoad = false
+                 (if (channelAdapter.items.isEmpty()) binding.sidebar else binding.channels).requestFocus()
+             }
+         }
+     }
+ 
+     private fun filtered(category: String) =
+         Categories.filter(category, allChannels, ChannelStore.favorites(this), ChannelStore.recent(this))
+ 
+     private fun refreshSidebar() {
+         val favorites = ChannelStore.favorites(this)
+diff --git a/app/src/main/res/layout/activity_main.xml b/app/src/main/res/layout/activity_main.xml
+index e28ecd1..4a7fb30 100644
+--- a/app/src/main/res/layout/activity_main.xml
++++ b/app/src/main/res/layout/activity_main.xml
+@@ -124,37 +124,37 @@
+                 android:layout_height="wrap_content"
+                 android:format12Hour="h:mm a"
+                 android:format24Hour="HH:mm"
+                 android:textColor="@color/text_primary"
+                 android:textSize="22sp" />
+         </LinearLayout>
+ 
+         <FrameLayout
+             android:layout_width="match_parent"
+             android:layout_height="0dp"
+             android:layout_marginTop="12dp"
+             android:layout_weight="1"
+-            android:clipChildren="false"
++            android:clipChildren="true"
+             android:clipToPadding="false">
+ 
+             <androidx.leanback.widget.VerticalGridView
+                 android:id="@+id/channels"
+                 android:layout_width="match_parent"
+                 android:layout_height="match_parent"
+-                android:clipChildren="false"
++                android:clipChildren="true"
+                 android:clipToPadding="false"
+                 android:horizontalSpacing="18dp"
+-                android:paddingStart="10dp"
++                android:paddingStart="16dp"
+                 android:paddingTop="14dp"
+-                android:paddingEnd="10dp"
++                android:paddingEnd="16dp"
+                 android:paddingBottom="28dp"
+                 android:verticalSpacing="18dp"
+                 app:numberOfColumns="4" />
+ 
+             <TextView
+                 android:id="@+id/empty"
+                 android:layout_width="wrap_content"
+                 android:layout_height="wrap_content"
+                 android:layout_gravity="center"
+                 android:gravity="center"
+                 android:maxWidth="520dp"
+                 android:textColor="@color/text_secondary"
+diff --git a/app/src/main/res/layout/item_channel.xml b/app/src/main/res/layout/item_channel.xml
+index be055f1..6d56427 100644
+--- a/app/src/main/res/layout/item_channel.xml
++++ b/app/src/main/res/layout/item_channel.xml
+@@ -56,31 +56,37 @@
+             android:layout_gravity="bottom|end"
+             android:layout_margin="8dp"
+             android:contentDescription="@null"
+             android:src="@drawable/ic_star" />
+     </FrameLayout>
+ 
+     <TextView
+         android:id="@+id/name"
+         android:layout_width="match_parent"
+         android:layout_height="wrap_content"
+         android:layout_marginStart="4dp"
+         android:layout_marginEnd="4dp"
+-        android:layout_marginTop="10dp"
++        android:layout_marginTop="6dp"
+         android:ellipsize="end"
+         android:fontFamily="sans-serif-medium"
++        android:gravity="center_vertical"
++        android:includeFontPadding="false"
+         android:maxLines="1"
++        android:minHeight="32sp"
+         android:textColor="@color/text_primary"
+         android:textSize="16sp" />
+ 
+     <TextView
+         android:id="@+id/meta"
+         android:layout_width="match_parent"
+         android:layout_height="wrap_content"
+         android:layout_marginStart="4dp"
+         android:layout_marginEnd="4dp"
+         android:layout_marginBottom="2dp"
+         android:ellipsize="end"
++        android:gravity="center_vertical"
++        android:includeFontPadding="false"
+         android:maxLines="1"
++        android:minHeight="26sp"
+         android:textColor="@color/text_secondary"
+         android:textSize="13sp" />
+ </LinearLayout>
