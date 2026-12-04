@@ -56,19 +56,63 @@ class ChannelAdapter(
 
     class Holder(val binding: ItemChannelBinding) : RecyclerView.ViewHolder(binding.root)
 
+    private companion object {
+        const val FOCUS_SCALE = 1.08f
+        const val FOCUS_LIFT = 12f
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val holder = Holder(ItemChannelBinding.inflate(LayoutInflater.from(parent.context), parent, false))
         holder.binding.root.setOnFocusChangeListener { v, hasFocus ->
-            val scale = if (hasFocus) 1.08f else 1f
-            v.animate().scaleX(scale).scaleY(scale).translationZ(if (hasFocus) 12f else 0f).setDuration(150).start()
+            val scale = if (hasFocus) FOCUS_SCALE else 1f
+            v.animate().scaleX(scale).scaleY(scale).translationZ(if (hasFocus) FOCUS_LIFT else 0f).setDuration(150).start()
         }
         return holder
     }
 
     override fun getItemCount() = items.size
 
+    /**
+     * The focus animation in onCreateViewHolder drives scaleX, scaleY and translationZ (not
+     * elevation). Put a card back to its resting state so a reused view never shows a stale one.
+     */
+    private fun resetCardState(card: View) {
+        card.animate().cancel()
+        card.scaleX = 1f
+        card.scaleY = 1f
+        card.translationZ = 0f
+    }
+
+    override fun onViewRecycled(holder: Holder) {
+        super.onViewRecycled(holder)
+        resetCardState(holder.binding.root)
+    }
+
+    /** RecyclerView can re-attach a cached view without recycling or rebinding it, so reset here too. */
+    override fun onViewDetachedFromWindow(holder: Holder) {
+        super.onViewDetachedFromWindow(holder)
+        resetCardState(holder.binding.root)
+    }
+
+    /**
+     * The focus listener only fires when focus changes. If a card still has focus when it is
+     * attached again, restore its focused look directly (no new animation is started).
+     */
+    override fun onViewAttachedToWindow(holder: Holder) {
+        super.onViewAttachedToWindow(holder)
+        val card = holder.binding.root
+        if (card.hasFocus() && card.scaleX < FOCUS_SCALE) {
+            card.animate().cancel()
+            card.scaleX = FOCUS_SCALE
+            card.scaleY = FOCUS_SCALE
+            card.translationZ = FOCUS_LIFT
+        }
+    }
+
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val channel = items[position]
+        // A card that is not focused starts from its resting state; a focused card keeps its own animation.
+        if (!holder.binding.root.hasFocus()) resetCardState(holder.binding.root)
         with(holder.binding) {
             number.text = (position + 1).toString()
             name.text = channel.name

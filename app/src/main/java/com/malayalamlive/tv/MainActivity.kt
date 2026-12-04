@@ -31,6 +31,8 @@ class MainActivity : AppCompatActivity() {
         const val ACTION_PLAYLISTS = "action:playlists"
         const val ACTION_UPDATE = "action:update"
         const val CATEGORY_DELAY_MS = 180L
+        const val STATE_CATEGORY = "category"
+        const val STATE_POSITION = "position"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -41,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private var currentCategory: String = Categories.MALAYALAM
     private var pendingCategory: String? = null
     private var firstLoad = true
+    private var restoredState: Pair<String, Int>? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val applyPending = Runnable { pendingCategory?.let { showCategory(it) }; pendingCategory = null }
@@ -68,6 +71,14 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         repository = PlaylistRepository(this)
         updater = Updater(this)
+
+        // The system rebuilt this screen (for example it freed memory while the player was open).
+        savedInstanceState?.let { state ->
+            state.getString(STATE_CATEGORY)?.let { category ->
+                currentCategory = category
+                restoredState = category to state.getInt(STATE_POSITION, 0)
+            }
+        }
 
         binding.sidebar.adapter = sidebarAdapter
         binding.sidebar.setOnChildViewHolderSelectedListener(object : OnChildViewHolderSelectedListener() {
@@ -114,19 +125,33 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_CATEGORY, currentCategory)
+        outState.putInt(STATE_POSITION, binding.channels.selectedPosition.coerceAtLeast(0))
+    }
+
     override fun onResume() {
         super.onResume()
         // Favourites and history change while watching; refresh counts without moving focus.
         if (allChannels.isNotEmpty()) {
             refreshSidebar()
             val updated = filtered(currentCategory)
-            channelAdapter.favorites = ChannelStore.favorites(this)
+            val favorites = ChannelStore.favorites(this)
             if (updated != channelAdapter.items) {
                 val position = binding.channels.selectedPosition
+                channelAdapter.favorites = favorites
                 channelAdapter.items = updated
                 binding.channels.selectedPosition = position.coerceIn(0, (updated.size - 1).coerceAtLeast(0))
-            } else {
-                channelAdapter.notifyItemRangeChanged(0, updated.size)
+            } else if (favorites != channelAdapter.favorites) {
+                // Same channels in the same order: rebind only the cards whose star changed.
+                val previous = channelAdapter.favorites
+                channelAdapter.favorites = favorites
+                updated.forEachIndexed { index, channel ->
+                    if (Categories.isFavorite(channel, previous) != Categories.isFavorite(channel, favorites)) {
+                        channelAdapter.notifyItemChanged(index)
+                    }
+                }
             }
         }
     }
@@ -148,6 +173,13 @@ class MainActivity : AppCompatActivity() {
             }
             refreshSidebar()
             showCategory(currentCategory, force = true)
+            restoredState?.let { (category, position) ->
+                restoredState = null
+                // Only if that category still exists; otherwise the position would belong to another list.
+                if (category == currentCategory) {
+                    binding.channels.selectedPosition = position.coerceIn(0, (channelAdapter.items.size - 1).coerceAtLeast(0))
+                }
+            }
             if (firstLoad || !binding.root.hasFocus()) {
                 firstLoad = false
                 (if (channelAdapter.items.isEmpty()) binding.sidebar else binding.channels).requestFocus()
